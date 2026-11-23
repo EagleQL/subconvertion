@@ -1077,7 +1077,7 @@ function attachFixedProvider(config, template, href, params) {
     url: fixedProviderUrl(href, params),
     path: `./proxy_providers/${FIXED_PROVIDER}.yaml`,
     interval: DEFAULT_PROVIDER_INTERVAL,
-    'health-check': { enable: true, url: 'http://cp.cloudflare.com/generate_204', interval: 300, lazy: true },
+    'health-check': { enable: true, url: 'https://www.youtube.com/generate_204', interval: 300, lazy: true },
   };
   for (const group of config['proxy-groups']) {
     if (group.name === PLACEHOLDER_GROUP || group.name?.includes('全球直连'))
@@ -1093,7 +1093,7 @@ function attachFixedProvider(config, template, href, params) {
   if (!fallback) {
     fallback = {
       name: PLACEHOLDER_GROUP, type: 'url-test', use: [],
-      url: 'http://cp.cloudflare.com/generate_204', interval: 300, tolerance: 50, lazy: true,
+      url: 'https://www.youtube.com/generate_204', interval: 300, tolerance: 50, lazy: true,
     };
     config['proxy-groups'].push(fallback);
   }
@@ -1206,6 +1206,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
       const directUrl = new URL(sub.url);
       directUrl.searchParams.delete('suffix');
       providers[name] = {
+        direct: true,
         url: directUrl.href,
         path: `./proxy_providers/sub-${sub.id}.yaml`,
         header: { 'User-Agent': [sub.ua || DEFAULT_UA] },
@@ -1257,6 +1258,10 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
       }
     }
     const result = { ...rest };
+    // 分组测速地址统一用真实业务地址(YouTube), 避免机场对 generate_204 这类标准测速地址做选择性放行,
+    // 导致过期/失效节点在 url-test/fallback 里被误判为可用(入口通但出口断)。
+    if (result.url)
+      result.url = 'https://www.youtube.com/generate_204';
     // Empty groups would fall back to mihomo's COMPATIBLE (= direct). Like the inline placeholder node,
     // give them a real proxy instead: a url-test group over all nodes. Only for groups empty right now,
     // so region groups that do have nodes keep their region semantics.
@@ -1293,7 +1298,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
   if (!fallbackGroup) {
     fallbackGroup = {
       name: PLACEHOLDER_GROUP, type: 'url-test',
-      url: 'http://cp.cloudflare.com/generate_204', interval: 300, tolerance: 50, lazy: true,
+      url: 'https://www.youtube.com/generate_204', interval: 300, tolerance: 50, lazy: true,
     };
     config['proxy-groups'].push(fallbackGroup);
   }
@@ -1310,13 +1315,15 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     type: 'http',
     url: providers[name].url,
     path: providers[name].path,
-    interval,
+    // 红杏云这类 IP 直连订阅需要手动在机场后台开开关(且仅 10 分钟有效), 自动拉取必然失败;
+    // 省略 interval 使其永不自动刷新, 只允许客户端手动刷新。
+    ...(providers[name].direct ? {} : { interval }),
     ...(providers[name].header && { header: providers[name].header }),
     ...(providers[name].override && { override: providers[name].override }),
     // Template-wide node filters (the backend applied them to inline nodes before)
     ...(template?.includeRemarks && { filter: template.includeRemarks }),
     ...(template?.excludeRemarks && { 'exclude-filter': template.excludeRemarks }),
-    'health-check': { enable: true, url: 'http://cp.cloudflare.com/generate_204', interval: 300, lazy: true },
+    'health-check': { enable: true, url: 'https://www.youtube.com/generate_204', interval: 300, lazy: true },
   }]));
 }
 function isHttpUrl(link) {
