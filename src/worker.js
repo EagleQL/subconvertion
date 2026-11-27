@@ -1102,14 +1102,25 @@ function fixedProviderResponse(env, url) {
     return new Response('Not Found', { status: 404 });
   const proxies = expandFixedNodes(parseFixedNodes(env.FIXED_NODES));
   applyNodeDefaults(proxies, url.searchParams);
-  // QUIC 类协议(hysteria2/tuic)走机场 UDP 转发常被拦截且有双重拥塞控制开销, 仅对 TCP 承载节点挂链式前置, 保留 QUIC 直连兜底
+  // QUIC 类协议(hysteria2/tuic)走机场 UDP 转发常被拦截且有双重拥塞控制开销;
+  // 对 TCP 承载节点保留直连版, 并额外克隆一个「[链式]」版挂 dialer-proxy, 方便在面板中按节点自由选择直连或链式
   const dialerProxy = (url.searchParams.get('dialer_proxy') || '').trim();
+  let outputProxies = proxies;
   if (dialerProxy) {
-    for (const proxy of proxies)
-      if (!proxy['dialer-proxy'] && !QUIC_PROXY_TYPES.has(String(proxy.type || '').toLowerCase()))
-        proxy['dialer-proxy'] = dialerProxy;
+    const usedNames = new Set(proxies.map((p) => p?.name).filter(Boolean));
+    outputProxies = [];
+    for (const proxy of proxies) {
+      outputProxies.push(proxy);
+      if (!proxy['dialer-proxy'] && !QUIC_PROXY_TYPES.has(String(proxy.type || '').toLowerCase())) {
+        const chainedName = `${proxy.name} [链式]`;
+        if (!usedNames.has(chainedName)) {
+          usedNames.add(chainedName);
+          outputProxies.push({ ...proxy, name: chainedName, 'dialer-proxy': dialerProxy });
+        }
+      }
+    }
   }
-  return new Response(jsYaml.dump({ proxies }), {
+  return new Response(jsYaml.dump({ proxies: outputProxies }), {
     headers: { 'Content-Type': 'text/yaml;charset=UTF-8', 'Cache-Control': 'no-store' },
   });
 }
