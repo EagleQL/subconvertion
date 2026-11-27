@@ -443,7 +443,8 @@ async function handleRequest(request, env, ctx, linkUrl = null) {
 					if (rewrittenRulesets)
 						console.warn(`[subconvertion] rewrote ${rewrittenRulesets} rule-provider url(s)`);
 					if (hasNodes && providerMode && config["proxy-groups"])
-						toProviderConfig(config, groupTemplate, linkUrl || request.url, providerInterval, subInfos, new Set(), fallbackAliases, url.searchParams);
+						toProviderConfig(config, groupTemplate, linkUrl || request.url, providerInterval, subInfos, new Set(), fallbackAliases, url.searchParams,
+							expandFixedNodes(parseFixedNodes(env.FIXED_NODES)).map((proxy) => proxy.name));
 					else if (config && typeof config === 'object' && config["proxy-groups"])
 						attachFixedProvider(config, groupTemplate, linkUrl || request.url, url.searchParams);
 					const resultNew = jsYaml.dump(config);
@@ -1264,7 +1265,9 @@ function expandFixedNodes(nodes) {
 // clients show traffic/expiry per subscription) instead of inline proxies.
 // Node regexes come from the template so new nodes join the right groups on provider refresh;
 // groups without a template definition fall back to an exact-name filter of their current nodes.
-function toProviderConfig(config, template, href, interval, subInfos = [], fixedNames = new Set(), fallbackNames = [], params = null) {
+// fixedProviderNames: phoenix-nolan 下发的自建节点名。它们不在后端转换结果里，判断分组是否为空时要算上，
+// 否则只匹配自建节点的分组会被误判为空、塞进临替节点。
+function toProviderConfig(config, template, href, interval, subInfos = [], fixedNames = new Set(), fallbackNames = [], params = null, fixedProviderNames = []) {
   const providers = {};
   const seenNames = new Set();
   // mihomo keys nodes by name, so same-named nodes from different providers (e.g. two accounts of one
@@ -1353,6 +1356,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     const hasOtherOptions = refs.some((n) => n !== 'DIRECT');
     const emptyFiltered = useProvider && !hasOtherOptions && matcher !== undefined
       && !providerNodes.some((n) => !matcher || matcher.test(n))
+      && !fixedProviderNames.some((n) => !matcher || matcher.test(n))
       && fixedMatched.length === 0;
     const directOnly = !useProvider && (!refs.length || (refs.length === 1 && refs[0] === 'DIRECT')) && !group.name?.includes('全球直连');
     if (emptyFiltered || directOnly) {
