@@ -362,6 +362,16 @@ async function handleRequest(request, env, ctx, linkUrl = null) {
     url.searchParams.delete("provider");
     url.searchParams.delete("provider_interval");
     url.searchParams.delete("dialer_proxy");
+    // 后端会按 URL 缓存远程模板，多个后端各自缓存、新旧不一；给模板地址加一次性参数，
+    // 让每次转换都拉最新模板（与 loadGroupTemplate 一致），改模板即时生效
+    const configParam = url.searchParams.get("config");
+    if (configParam && isHttpUrl(configParam)) {
+      try {
+        const freshConfig = new URL(configParam);
+        freshConfig.searchParams.set("_t", String(Date.now()));
+        url.searchParams.set("config", freshConfig.href);
+      } catch {}
+    }
     let rpResponse;
     try {
       rpResponse = await fetchFromBackends(backends, url.pathname + url.search, request);
