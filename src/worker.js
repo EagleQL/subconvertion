@@ -1049,13 +1049,11 @@ const FIXED_PROVIDER = 'phoenix-nolan';
 const PLACEHOLDER_GROUP = '🚥‼️ 临替节点';
 const DIALER_GROUP = '🛫 链式前置';
 const DIALER_AUTO_GROUP = '⚡ 自动前置';
-// 近岸低延迟中转地区(港/新/日/台/韩), 避免链式前置选到欧美/南美绕远路
-const DIALER_TRANSIT_FILTER = '(?:香港|港|HK|Hong ?Kong|🇭🇰|新加坡|坡|狮城|SG|Singapore|🇸🇬|日本|东京|大阪|川日|沪日|深日|JP|Japan|🇯🇵|台湾|台|台北|新北|彰化|TW|Taiwan|🇹🇼|韩国|韩|韓|首尔|KR|Korea|🇰🇷)';
-const DIALER_EXCLUDE_FILTER = '(?:剩余|到期|过期|套餐|官网|网址|邮箱|重置|续费|公告|客服|群组|异常|重新导入|遇到超时)';
-const DIALER_TRANSIT_RE = new RegExp(DIALER_TRANSIT_FILTER, 'i');
-const DIALER_EXCLUDE_RE = new RegExp(DIALER_EXCLUDE_FILTER, 'i');
-// 解析固定节点的链式前置策略组: 默认在有机场节点时启用 DIALER_GROUP; ?dialer_proxy=0/false/off/none/direct 可关闭, 其他非空值指定自定义组名
-function resolveDialerProxy(href, params, hasAirportNodes) {
+// 服务端开启 SNI 嗅探覆写的机场会劫持 REALITY 伪装域名(如 www.cloudflare.com), 不能放入自动前置
+const DIALER_AUTO_EXCLUDE_PROVIDER_RE = /红杏云/;
+// 解析固定节点的链式前置策略组: 前置组统一由模板定义, Worker 不再重复插入;
+// ?dialer_proxy=0/false/off/none/direct 可关闭, 其他非空值指定自定义组名
+function resolveDialerProxy(href, params, hasDialerGroup) {
   let raw;
   try {
     raw = new URL(href).searchParams.get('dialer_proxy');
@@ -1065,23 +1063,7 @@ function resolveDialerProxy(href, params, hasAirportNodes) {
     return null;
   if (raw && !/^(1|true)$/i.test(raw))
     return raw;
-  return hasAirportNodes ? DIALER_GROUP : null;
-}
-function insertDialerGroups(groups, dialerGroup, autoGroup) {
-  if (!groups.some((g) => g.name === dialerGroup.name)) {
-    const anchor = groups.findIndex((g) => g.name === '🚀 手动切换');
-    if (anchor >= 0)
-      groups.splice(anchor + 1, 0, dialerGroup);
-    else
-      groups.push(dialerGroup);
-  }
-  if (!groups.some((g) => g.name === autoGroup.name)) {
-    const placeholderIdx = groups.findIndex((g) => g.name === PLACEHOLDER_GROUP);
-    if (placeholderIdx >= 0)
-      groups.splice(placeholderIdx, 0, autoGroup);
-    else
-      groups.push(autoGroup);
-  }
+  return hasDialerGroup ? DIALER_GROUP : null;
 }
 // 临替条目显示成「🚥‼️ 临替节点」加上被复制的那个节点的原名
 function fallbackDisplayName(original) {
@@ -1140,10 +1122,8 @@ function fixedProviderResponse(env, url) {
 function attachFixedProvider(config, template, href, params) {
   if (!config || typeof config !== 'object' || !Array.isArray(config['proxy-groups']))
     return;
-  const usableInline = (config.proxies || [])
-    .map((p) => p?.name)
-    .filter((n) => n && !n.startsWith(PLACEHOLDER_GROUP) && !DIALER_EXCLUDE_RE.test(n));
-  const dialerProxy = resolveDialerProxy(href, params, usableInline.length > 0);
+  const hasDialerGroup = config['proxy-groups'].some((g) => g.name === DIALER_GROUP);
+  const dialerProxy = resolveDialerProxy(href, params, hasDialerGroup);
   config['proxy-providers'] = config['proxy-providers'] || {};
   config['proxy-providers'][FIXED_PROVIDER] = {
     type: 'http',
@@ -1171,18 +1151,6 @@ function attachFixedProvider(config, template, href, params) {
     config['proxy-groups'].push(fallback);
   }
   fallback.use = [...new Set([...(fallback.use || []), FIXED_PROVIDER])];
-  if (dialerProxy === DIALER_GROUP && usableInline.length > 0) {
-    const transitInline = usableInline.filter((n) => DIALER_TRANSIT_RE.test(n));
-    insertDialerGroups(
-      config['proxy-groups'],
-      { name: DIALER_GROUP, type: 'select', proxies: [DIALER_AUTO_GROUP, 'DIRECT', ...usableInline] },
-      {
-        name: DIALER_AUTO_GROUP, type: 'url-test',
-        url: 'https://www.youtube.com/generate_204', interval: 300, tolerance: 50,
-        proxies: transitInline.length ? transitInline : usableInline,
-      }
-    );
-  }
 }
 function addFallbackAlias(config, source) {
   if (!source?.name)
@@ -1322,17 +1290,20 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
   const compile = (pattern) => { try { return pattern ? new RegExp(pattern) : null; } catch { return undefined; } };
   const include = compile(template?.includeRemarks), exclude = compile(template?.excludeRemarks);
   const providerNodes = [...nodeNames].filter((n) => (!include || include.test(n)) && !(exclude && exclude.test(n)));
-  const usableAirportNodes = providerNodes.filter((n) => !DIALER_EXCLUDE_RE.test(n));
-  const dialerProxy = resolveDialerProxy(href, params, airportProviders.length > 0 && usableAirportNodes.length > 0);
+  const hasDialerGroup = config['proxy-groups'].some((g) => g.name === DIALER_GROUP);
+  const dialerProxy = resolveDialerProxy(href, params, hasDialerGroup && airportProviders.length > 0);
   providers[FIXED_PROVIDER] = {
     url: fixedProviderUrl(href, params, dialerProxy),
     path: `./proxy_providers/${FIXED_PROVIDER}.yaml`,
   };
   const providerNames = Object.keys(providers);
+  const autoDialerProviders = airportProviders.filter((name) => !DIALER_AUTO_EXCLUDE_PROVIDER_RE.test(name));
   const groupNames = new Set(config['proxy-groups'].map((g) => g.name));
   const isPolicy = (n) => groupNames.has(n) || BUILTIN_POLICIES.has(n);
   config['proxy-groups'] = config['proxy-groups'].map((group) => {
     const { proxies = [], ...rest } = group;
+    const isDialerGroup = group.name === DIALER_GROUP;
+    const isDialerAutoGroup = group.name === DIALER_AUTO_GROUP;
     const definition = template?.groups.get(group.name);
     const supported = definition && !definition.filters.some((f) => f.startsWith('!!'));
     let refs, filter, useProvider = false;
@@ -1360,13 +1331,13 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     // give them a real proxy instead: a url-test group over all nodes. Only for groups empty right now,
     // so region groups that do have nodes keep their region semantics.
     const matcher = useProvider ? compile(filter) : null;
-    const fixedMatched = useProvider
+    const fixedMatched = useProvider && !isDialerGroup && !isDialerAutoGroup
       ? fixedList.filter((proxy) => !filter || (matcher && matcher.test(proxy.name)))
       : [];
     const hasOtherOptions = refs.some((n) => n !== 'DIRECT');
     const emptyFiltered = useProvider && !hasOtherOptions && matcher !== undefined
       && !providerNodes.some((n) => !matcher || matcher.test(n))
-      && !fixedProviderNames.some((n) => !matcher || matcher.test(n))
+      && (isDialerGroup || isDialerAutoGroup || !fixedProviderNames.some((n) => !matcher || matcher.test(n)))
       && fixedMatched.length === 0;
     const directOnly = !useProvider && (!refs.length || (refs.length === 1 && refs[0] === 'DIRECT')) && !group.name?.includes('全球直连');
     if (emptyFiltered || directOnly) {
@@ -1382,8 +1353,14 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     if (refs.length || !useProvider)
       result.proxies = refs.length ? refs : ['DIRECT'];
     if (useProvider) {
+      // 前置组仅引用机场 provider, 绝不混入 phoenix-nolan (防拨号循环); 自动前置额外排除 SNI 劫持机场(红杏云)
+      const targetProviders = isDialerAutoGroup
+        ? (autoDialerProviders.length ? autoDialerProviders : airportProviders)
+        : isDialerGroup
+          ? airportProviders
+          : providerNames;
       // A fresh array per group, so the YAML dump does not emit anchors/aliases
-      result.use = [...providerNames];
+      result.use = [...targetProviders];
       if (filter)
         result.filter = filter;
     }
@@ -1398,25 +1375,6 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     config['proxy-groups'].push(fallbackGroup);
   }
   fallbackGroup.use = [...new Set([...(fallbackGroup.use || []), ...providerNames])];
-  if (dialerProxy === DIALER_GROUP && airportProviders.length > 0 && usableAirportNodes.length > 0) {
-    const hasTransitNodes = usableAirportNodes.some((n) => DIALER_TRANSIT_RE.test(n));
-    insertDialerGroups(
-      config['proxy-groups'],
-      {
-        name: DIALER_GROUP, type: 'select',
-        proxies: [DIALER_AUTO_GROUP, 'DIRECT'],
-        use: [...airportProviders],
-        'exclude-filter': DIALER_EXCLUDE_FILTER,
-      },
-      {
-        name: DIALER_AUTO_GROUP, type: 'url-test',
-        url: 'https://www.youtube.com/generate_204', interval: 300, tolerance: 50,
-        use: [...airportProviders],
-        ...(hasTransitNodes && { filter: DIALER_TRANSIT_FILTER }),
-        'exclude-filter': DIALER_EXCLUDE_FILTER,
-      }
-    );
-  }
   const fallbackAliases = (config.proxies || []).filter((proxy) => fallbackNames.includes(proxy.name));
   delete config.proxies;
   const kept = [...fixedList];
