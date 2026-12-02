@@ -1384,7 +1384,12 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
       result.url = 'https://www.youtube.com/generate_204';
     // Empty groups would fall back to mihomo's COMPATIBLE (= direct). Prefer the next fallback peer
     // when this group sits in a fallback chain; otherwise use the all-node placeholder group.
-    if (emptyFiltered || directOnly) {
+    // 家宽过滤组（节点可能来自客户端直连订阅如红杏云，或未来刷新才出现）绝不混入自建/非家宽/临替组：
+    // select 组保持纯 provider 过滤；url-test 组用 REJECT 占位防直连泄露，待刷新出家宽节点后自动测速切换。
+    if (emptyFiltered && item.group.name?.includes('家庭宽带')) {
+      if ((rest.type || item.definition?.type) === 'url-test')
+        refs = ['REJECT'];
+    } else if (emptyFiltered || directOnly) {
       const fallbackTarget = emptyFiltered ? resolveEmptyFallback(item.group.name) : null;
       if (fallbackTarget) {
         refs = [...refs.filter((n) => n !== 'DIRECT'), fallbackTarget];
