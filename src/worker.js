@@ -1300,7 +1300,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
   const autoDialerProviders = airportProviders.filter((name) => !DIALER_AUTO_EXCLUDE_PROVIDER_RE.test(name));
   const groupNames = new Set(config['proxy-groups'].map((g) => g.name));
   const isPolicy = (n) => groupNames.has(n) || BUILTIN_POLICIES.has(n);
-  config['proxy-groups'] = config['proxy-groups'].map((group) => {
+  const prepared = config['proxy-groups'].map((group) => {
     const { proxies = [], ...rest } = group;
     const isDialerGroup = group.name === DIALER_GROUP;
     const isDialerAutoGroup = group.name === DIALER_AUTO_GROUP;
@@ -1322,14 +1322,6 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
         filter = `^(?:${nodes.map(escapeRegex).join('|')})$`;
       }
     }
-    const result = { ...rest };
-    // 分组测速地址统一用真实业务地址(YouTube), 避免机场对 generate_204 这类标准测速地址做选择性放行,
-    // 导致过期/失效节点在 url-test/fallback 里被误判为可用(入口通但出口断)。
-    if (result.url)
-      result.url = 'https://www.youtube.com/generate_204';
-    // Empty groups would fall back to mihomo's COMPATIBLE (= direct). Like the inline placeholder node,
-    // give them a real proxy instead: a url-test group over all nodes. Only for groups empty right now,
-    // so region groups that do have nodes keep their region semantics.
     const matcher = useProvider ? compile(filter) : null;
     const fixedMatched = useProvider && !isDialerGroup && !isDialerAutoGroup
       ? fixedList.filter((proxy) => !filter || (matcher && matcher.test(proxy.name)))
@@ -1340,11 +1332,69 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
       && (isDialerGroup || isDialerAutoGroup || !fixedProviderNames.some((n) => !matcher || matcher.test(n)))
       && fixedMatched.length === 0;
     const directOnly = !useProvider && (!refs.length || (refs.length === 1 && refs[0] === 'DIRECT')) && !group.name?.includes('全球直连');
+    return { group, rest, isDialerGroup, isDialerAutoGroup, definition, refs, filter, useProvider, fixedMatched, emptyFiltered, directOnly };
+  });
+  const emptyGroups = new Set(prepared.filter((item) => item.emptyFiltered || item.directOnly).map((item) => item.group.name));
+  const edges = new Map(prepared.map((item) => [item.group.name, new Set(item.refs.filter((n) => groupNames.has(n)))]));
+  const canReach = (from, target) => {
+    if (from === target)
+      return true;
+    const visited = new Set([from]);
+    const queue = [from];
+    while (queue.length) {
+      const current = queue.shift();
+      for (const next of edges.get(current) || []) {
+        if (next === target)
+          return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+  // 空过滤组若处于某个 fallback 组中, 优先降级到该 fallback 组的下一顺位非空组(避免塞入全节点临替组劫持降级链路)
+  const resolveEmptyFallback = (name) => {
+    if (name === DIALER_GROUP || name === DIALER_AUTO_GROUP)
+      return null;
+    const candidates = [];
+    for (const item of prepared) {
+      if ((item.rest.type || item.definition?.type) !== 'fallback')
+        continue;
+      const idx = item.refs.indexOf(name);
+      if (idx < 0)
+        continue;
+      for (const next of item.refs.slice(idx + 1)) {
+        if (groupNames.has(next) && next !== DIALER_GROUP && next !== DIALER_AUTO_GROUP && !next.includes('全球直连') && !candidates.includes(next))
+          candidates.push(next);
+      }
+    }
+    return candidates.find((c) => !emptyGroups.has(c) && !canReach(c, name))
+      || candidates.find((c) => !canReach(c, name))
+      || null;
+  };
+  config['proxy-groups'] = prepared.map((item) => {
+    const { rest, isDialerGroup, isDialerAutoGroup, filter, useProvider, fixedMatched, emptyFiltered, directOnly } = item;
+    let { refs } = item;
+    const result = { ...rest };
+    // 分组测速地址统一用真实业务地址(YouTube), 避免机场对 generate_204 这类标准测速地址做选择性放行,
+    // 导致过期/失效节点在 url-test/fallback 里被误判为可用(入口通但出口断)。
+    if (result.url)
+      result.url = 'https://www.youtube.com/generate_204';
+    // Empty groups would fall back to mihomo's COMPATIBLE (= direct). Prefer the next fallback peer
+    // when this group sits in a fallback chain; otherwise use the all-node placeholder group.
     if (emptyFiltered || directOnly) {
-      refs = [...refs.filter((n) => n !== 'DIRECT'), PLACEHOLDER_GROUP];
-      for (const name of fallbackNames)
-        if (!refs.includes(name))
-          refs.push(name);
+      const fallbackTarget = emptyFiltered ? resolveEmptyFallback(item.group.name) : null;
+      if (fallbackTarget) {
+        refs = [...refs.filter((n) => n !== 'DIRECT'), fallbackTarget];
+        edges.get(item.group.name).add(fallbackTarget);
+      } else {
+        refs = [...refs.filter((n) => n !== 'DIRECT'), PLACEHOLDER_GROUP];
+        for (const name of fallbackNames)
+          if (!refs.includes(name))
+            refs.push(name);
+      }
     } else {
       for (const proxy of fixedMatched)
         if (!refs.includes(proxy.name))
