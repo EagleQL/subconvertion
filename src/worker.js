@@ -1053,6 +1053,7 @@ const AUTO_SELECT_GROUP = '♻️ 自动选择';
 const CHAINED_GROUP = '🔗 链式节点';
 const MANUAL_SELECT_GROUP = '🚀 手动切换';
 const TRAFFIC_INFO_GROUP = '💰 剩余流量';
+const SELF_HOSTED_FALLBACK_GROUPS = new Set(['🏠 自建节点', '🏠🇺🇸 自建节点(美国)']);
 const CHAINED_EXCLUDE_FILTER = '链式';
 const CHAINED_NODE_RE = /链式/;
 // 服务端开启 SNI 嗅探覆写的机场会劫持 REALITY 伪装域名(如 www.cloudflare.com), 不能放入自动前置
@@ -1060,9 +1061,9 @@ const DIALER_AUTO_EXCLUDE_PROVIDER_RE = /红杏云/;
 function isChainedGroupName(name) {
   return Boolean(name && name.includes('链式节点'));
 }
-// 除链式专属组、手动切换、剩余流量或显式正向匹配链式的分组外，其他 provider 分组一律排除链式节点
+// 除链式专属组、自建 fallback 组、手动切换、剩余流量或显式正向匹配链式的分组外，其他 provider 分组一律排除链式节点
 function shouldExcludeChainedNodes(groupName, filter) {
-  if (!groupName || isChainedGroupName(groupName) || groupName === MANUAL_SELECT_GROUP || groupName === TRAFFIC_INFO_GROUP)
+  if (!groupName || isChainedGroupName(groupName) || SELF_HOSTED_FALLBACK_GROUPS.has(groupName) || groupName === MANUAL_SELECT_GROUP || groupName === TRAFFIC_INFO_GROUP)
     return false;
   if (filter && CHAINED_NODE_RE.test(filter) && !/\(\?!\.?\*[^)]*链式/.test(filter))
     return false;
@@ -1079,18 +1080,20 @@ function appendChainedFixedNodes(proxies, dialerProxy) {
   if (!dialerProxy)
     return proxies;
   const usedNames = new Set(proxies.map((p) => p?.name).filter(Boolean));
-  const outputProxies = [];
+  const directProxies = [];
+  const chainedProxies = [];
   for (const proxy of proxies) {
-    outputProxies.push(proxy);
+    directProxies.push(proxy);
     if (!proxy['dialer-proxy'] && !QUIC_PROXY_TYPES.has(String(proxy.type || '').toLowerCase())) {
       const chainedName = `${proxy.name} [链式]`;
       if (!usedNames.has(chainedName)) {
         usedNames.add(chainedName);
-        outputProxies.push({ ...proxy, name: chainedName, 'dialer-proxy': dialerProxy });
+        chainedProxies.push({ ...proxy, name: chainedName, 'dialer-proxy': dialerProxy });
       }
     }
   }
-  return outputProxies;
+  // 全部直连节点排在前、全部 [链式] 节点排在末尾，使 fallback 自建组天然先耗尽所有直连再降级链式
+  return [...directProxies, ...chainedProxies];
 }
 // 解析固定节点的链式前置策略组: 前置组统一由模板定义, Worker 不再重复插入;
 // ?dialer_proxy=0/false/off/none/direct 可关闭, 其他非空值指定自定义组名
