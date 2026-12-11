@@ -98,8 +98,13 @@ async function handleRequest(request, env, ctx, linkUrl = null) {
     // 规则集转换透传给后端(依次重试); 配置里的 rule-providers 地址会被改写到这里
     if (pathSegments[0] === "getruleset")
       return relayRuleset(url, backends, SUB_BUCKET, ctx);
-    if (pathSegments[0] === "providers" && pathSegments[1] === FIXED_PROVIDER)
-      return fixedProviderResponse(env, url);
+    if (pathSegments[0] === "providers" && pathSegments[1] === FIXED_PROVIDER) {
+      if (pathSegments[2] === "traffic" && pathSegments.length === 3)
+        return fixedProviderTrafficResponse(request, env);
+      if (pathSegments.length === 2)
+        return fixedProviderResponse(env, url);
+      return new Response('Not Found', { status: 404 });
+    }
     if (pathSegments.length === 0) {
       const response = await fetch(frontendUrl);
       if (response.status !== 200) {
@@ -1132,7 +1137,166 @@ function fixedProviderUrl(href, params, dialerProxy = null) {
   return url.href;
 }
 const QUIC_PROXY_TYPES = new Set(['hysteria', 'hysteria2', 'tuic']);
-function fixedProviderResponse(env, url) {
+const FIXED_PROVIDER_INTERVAL = 1800; // 30 minutes
+const FIXED_TRAFFIC_PREFIX = `traffic/${FIXED_PROVIDER}/`;
+const FIXED_TRAFFIC_STALE_SECONDS = 30 * 24 * 3600;
+const DEFAULT_FIXED_TRAFFIC_TOTAL = 10 * 1024 ** 4; // 10 TiB (OCI Always Free monthly egress)
+const TRAFFIC_HOST_RE = /^[A-Za-z0-9._-]{1,64}$/;
+function parseNonNegativeInt(value, defaultValue = null) {
+  if (value === undefined || value === null || value === '')
+    return defaultValue;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    return null;
+  return value;
+}
+function parseTrafficTotalOverride(raw) {
+  if (raw === undefined || raw === null)
+    return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed || !/^\d+$/.test(trimmed))
+    return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : null;
+}
+function authorizeTrafficRequest(request, env) {
+  const tokens = String(env.TRAFFIC_REPORT_TOKEN || '').split(',').map((t) => t.trim()).filter(Boolean);
+  if (!tokens.length)
+    return new Response('TRAFFIC_REPORT_TOKEN is not configured', { status: 500 });
+  const auth = request.headers.get('Authorization') || '';
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  const token = match ? match[1].trim() : '';
+  if (!token || !tokens.some((candidate) => timingSafeEqual(candidate, token)))
+    return new Response('Unauthorized', { status: 401 });
+  return null;
+}
+async function listTrafficKeys(bucket) {
+  if (typeof bucket?.list !== 'function')
+    return [];
+  const keys = [];
+  let cursor;
+  while (true) {
+    const listed = await bucket.list({ prefix: FIXED_TRAFFIC_PREFIX, ...(cursor ? { cursor } : {}) });
+    const entries = listed?.objects || listed?.keys || [];
+    for (const entry of entries) {
+      const key = entry?.key || entry?.name;
+      if (key && key.endsWith('.json'))
+        keys.push(key);
+    }
+    if (!listed?.truncated || !listed?.cursor)
+      break;
+    cursor = listed.cursor;
+  }
+  return keys;
+}
+async function loadFixedTrafficSummary(env) {
+  const bucket = env.SUB_BUCKET;
+  if (typeof bucket?.list !== 'function' || typeof bucket?.get !== 'function')
+    return null;
+  const keys = await listTrafficKeys(bucket);
+  if (!keys.length)
+    return null;
+  const now = Math.floor(Date.now() / 1000);
+  const records = await Promise.all(keys.map(async (key) => {
+    try {
+      const obj = await bucket.get(key);
+      if (!obj)
+        return null;
+      const text = typeof obj === 'string' ? obj : await obj.text();
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? { key, ...parsed } : null;
+    } catch (error) {
+      console.warn(`[subconvertion] failed to read traffic record ${key}: ${error}`);
+      return null;
+    }
+  }));
+  const activeHosts = [];
+  const staleHosts = [];
+  for (const record of records) {
+    if (!record)
+      continue;
+    const freshness = Number.isFinite(record.received_at) && record.received_at > 0
+      ? record.received_at
+      : (Number.isFinite(record.updated_at) && record.updated_at > 0 ? record.updated_at : 0);
+    if (!freshness || now - freshness > FIXED_TRAFFIC_STALE_SECONDS)
+      staleHosts.push(record);
+    else
+      activeHosts.push(record);
+  }
+  if (!activeHosts.length)
+    return { summary: null, activeHosts, staleHosts };
+  let upload = 0;
+  let download = 0;
+  let reportedTotal = 0;
+  let expire = 0;
+  for (const record of activeHosts) {
+    if (Number.isFinite(record.upload) && record.upload > 0)
+      upload += Math.floor(record.upload);
+    if (Number.isFinite(record.download) && record.download > 0)
+      download += Math.floor(record.download);
+    if (Number.isFinite(record.total) && record.total > 0)
+      reportedTotal += Math.floor(record.total);
+    if (Number.isFinite(record.expire) && record.expire > 0)
+      expire = expire > 0 ? Math.min(expire, Math.floor(record.expire)) : Math.floor(record.expire);
+  }
+  const totalOverride = parseTrafficTotalOverride(env.FIXED_TRAFFIC_TOTAL);
+  const total = totalOverride !== null
+    ? totalOverride
+    : (reportedTotal > 0 ? reportedTotal : DEFAULT_FIXED_TRAFFIC_TOTAL);
+  const header = `upload=${upload}; download=${download}; total=${total}; expire=${expire}`;
+  return { summary: { upload, download, total, expire, header }, activeHosts, staleHosts };
+}
+async function fixedProviderTrafficResponse(request, env) {
+  const denied = authorizeTrafficRequest(request, env);
+  if (denied)
+    return denied;
+  const jsonHeaders = { 'Content-Type': 'application/json;charset=UTF-8', 'Cache-Control': 'no-store' };
+  if (request.method === 'GET') {
+    const data = await loadFixedTrafficSummary(env);
+    return new Response(JSON.stringify({
+      summary: data?.summary || null,
+      active_hosts: data?.activeHosts || [],
+      stale_hosts: data?.staleHosts || [],
+    }), { headers: jsonHeaders });
+  }
+  if (request.method !== 'POST')
+    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, POST' } });
+  if (typeof env.SUB_BUCKET?.put !== 'function')
+    return new Response('Storage binding SUB_BUCKET is not available', { status: 500 });
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response(JSON.stringify({ error: 'Invalid JSON body' }), { status: 400, headers: jsonHeaders });
+  }
+  const host = typeof body?.host === 'string' ? body.host.trim() : '';
+  if (!host || host === '.' || host === '..' || !TRAFFIC_HOST_RE.test(host))
+    return new Response(JSON.stringify({ error: 'Invalid host' }), { status: 400, headers: jsonHeaders });
+  const upload = parseNonNegativeInt(body?.upload);
+  const download = parseNonNegativeInt(body?.download);
+  const total = parseNonNegativeInt(body?.total, 0);
+  const expire = parseNonNegativeInt(body?.expire, 0);
+  const windowDays = parseNonNegativeInt(body?.window_days, 30);
+  if (upload === null || download === null || total === null || expire === null || !windowDays)
+    return new Response(JSON.stringify({ error: 'Invalid traffic counters' }), { status: 400, headers: jsonHeaders });
+  const now = Math.floor(Date.now() / 1000);
+  const updatedAt = parseNonNegativeInt(body?.updated_at, now) || now;
+  const source = typeof body?.source === 'string' && body.source.trim() ? body.source.trim().slice(0, 64) : 'unknown';
+  const record = {
+    host,
+    window_days: windowDays,
+    upload,
+    download,
+    total,
+    expire,
+    source,
+    updated_at: updatedAt,
+    received_at: now,
+  };
+  const key = `${FIXED_TRAFFIC_PREFIX}${host}.json`;
+  await env.SUB_BUCKET.put(key, JSON.stringify(record));
+  return new Response(JSON.stringify({ ok: true, key, record }), { headers: jsonHeaders });
+}
+async function fixedProviderResponse(env, url) {
   const tokens = (env.ACCESS_TOKEN || '').split(',').map((token) => token.trim()).filter(Boolean);
   const token = url.searchParams.get('token') || '';
   if (tokens.length && !tokens.some((candidate) => timingSafeEqual(candidate, token)))
@@ -1143,9 +1307,15 @@ function fixedProviderResponse(env, url) {
   // 对 TCP 承载节点保留直连版, 并额外克隆一个「[链式]」版挂 dialer-proxy, 方便在面板中按节点自由选择直连或链式
   const dialerProxy = (url.searchParams.get('dialer_proxy') || '').trim();
   const outputProxies = appendChainedFixedNodes(proxies, dialerProxy);
-  return new Response(jsYaml.dump({ proxies: outputProxies }), {
-    headers: { 'Content-Type': 'text/yaml;charset=UTF-8', 'Cache-Control': 'no-store' },
-  });
+  const headers = { 'Content-Type': 'text/yaml;charset=UTF-8', 'Cache-Control': 'no-store' };
+  try {
+    const traffic = await loadFixedTrafficSummary(env);
+    if (traffic?.summary?.header)
+      headers['Subscription-Userinfo'] = traffic.summary.header;
+  } catch (error) {
+    console.warn(`[subconvertion] failed to load fixed provider traffic: ${error}`);
+  }
+  return new Response(jsYaml.dump({ proxies: outputProxies }), { headers });
 }
 // 按策略模板里的节点名正则把 phoenix-nolan 挂到对应分组，不写死国家。
 // 临替分组按 fallback 顺位先走非链式自动选择、再降级到链式节点组（避免循环与平时误入链式）。
@@ -1160,7 +1330,7 @@ function attachFixedProvider(config, template, href, params) {
     type: 'http',
     url: fixedProviderUrl(href, params, dialerProxy),
     path: `./proxy_providers/${FIXED_PROVIDER}.yaml`,
-    interval: DEFAULT_PROVIDER_INTERVAL,
+    interval: FIXED_PROVIDER_INTERVAL,
     'health-check': { enable: true, url: 'https://www.youtube.com/generate_204', interval: 300, lazy: true },
   };
   for (const group of config['proxy-groups']) {
@@ -1348,6 +1518,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
   providers[FIXED_PROVIDER] = {
     url: fixedProviderUrl(href, params, dialerProxy),
     path: `./proxy_providers/${FIXED_PROVIDER}.yaml`,
+    interval: FIXED_PROVIDER_INTERVAL,
   };
   const providerNames = Object.keys(providers);
   const autoDialerProviders = airportProviders.filter((name) => !DIALER_AUTO_EXCLUDE_PROVIDER_RE.test(name));
@@ -1524,7 +1695,7 @@ function toProviderConfig(config, template, href, interval, subInfos = [], fixed
     path: providers[name].path,
     // 红杏云这类 IP 直连订阅需要手动在机场后台开开关(且仅 10 分钟有效), 自动拉取必然失败;
     // 省略 interval 使其永不自动刷新, 只允许客户端手动刷新。
-    ...(providers[name].direct ? {} : { interval }),
+    ...(providers[name].direct ? {} : { interval: providers[name].interval ?? interval }),
     ...(providers[name].header && { header: providers[name].header }),
     ...(providers[name].override && { override: providers[name].override }),
     // Template-wide node filters (the backend applied them to inline nodes before)
